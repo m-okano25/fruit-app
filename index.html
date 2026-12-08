@@ -498,7 +498,7 @@
   <div>
     <h1>果物売上管理アプリ</h1>
     <div class="subtitle">Amazon・メルカリ・リベシティ市場・その他 ネット販売管理</div>
-    <div id="app-version" style="font-size:0.72rem;color:rgba(255,255,255,0.82);margin-top:3px;">v2026.12.08-1</div>
+    <div id="app-version" style="font-size:0.72rem;color:rgba(255,255,255,0.82);margin-top:3px;">v2026.12.08-2</div>
   </div>
   <div class="sync-badge" id="sync-badge" title="同期ステータス">
     <div class="sync-dot" id="sync-dot"></div>
@@ -1138,9 +1138,12 @@ let cloudSyncInFlight = false;
 let cloudSyncPending = false;
 let deletedProductKeys = new Set(JSON.parse(localStorage.getItem('fruits_deletedProductKeys') || '[]'));
 let deletedInventoryKeys = new Set(JSON.parse(localStorage.getItem('fruits_deletedInventoryKeys') || '[]'));
+let deletedSaleIds = new Set(JSON.parse(localStorage.getItem('fruits_deletedSaleIds') || '[]').map(String));
 
 // 削除情報もクラウドで共有し、別端末の古い商品が復活するのを防ぐ
 function mergeCloudDeletionKeys(data) {
+  (data.deletedSaleIds || []).forEach(id => deletedSaleIds.add(String(id)));
+  localStorage.setItem('fruits_deletedSaleIds', JSON.stringify([...deletedSaleIds]));
   (data.deletedProductKeys || []).forEach(key => deletedProductKeys.add(key));
   (data.deletedInventoryKeys || []).forEach(key => deletedInventoryKeys.add(key));
   localStorage.setItem('fruits_deletedProductKeys', JSON.stringify([...deletedProductKeys]));
@@ -1310,7 +1313,8 @@ async function syncToCloud(force, showAlert) {
     applyDeletionKeys();
     const payload = JSON.stringify({
       sales, products, inventory, stockHistory,
-      syncVersion: 2,
+      syncVersion: 3,
+      deletedSaleIds: [...deletedSaleIds],
       deletedProductKeys: [...deletedProductKeys],
       deletedInventoryKeys: [...deletedInventoryKeys]
     });
@@ -1393,7 +1397,7 @@ function mergeSales(localSales, cloudSales) {
     const cloudUpdated = existing.updatedAt || 0;
     map.set(key, localUpdated > cloudUpdated ? item : existing);
   });
-  return [...map.values()];
+  return [...map.values()].filter(item => !deletedSaleIds.has(String(item.id)));
 }
 
 function mergeByKey(localItems, cloudItems, keyFn) {
@@ -2042,7 +2046,9 @@ function saveEditEntry() {
 
 function deleteEntry(id) {
   if (!confirm('この売上データを削除しますか？')) return;
-  sales = sales.filter(s => s.id !== id);
+  deletedSaleIds.add(String(id));
+  localStorage.setItem('fruits_deletedSaleIds', JSON.stringify([...deletedSaleIds]));
+  sales = sales.filter(s => String(s.id) !== String(id));
   saveSales();
   renderList();
 }

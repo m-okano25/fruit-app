@@ -42,18 +42,22 @@ function historyId(item) {
 }
 
 async function readTable(db, tableName) {
-  const result = await db.prepare(`SELECT data FROM ${tableName}`).all();
+  const query = tableName === "sales"
+    ? "SELECT data FROM sales WHERE NOT EXISTS (SELECT 1 FROM sync_meta WHERE key = 'deleted_sale:' || sales.id)"
+    : `SELECT data FROM ${tableName}`;
+  const result = await db.prepare(query).all();
   return (result.results || []).map((row) => JSON.parse(row.data));
 }
 
 async function getAllData(db) {
-  const [sales, products, inventory, stockHistory, deletedProductsRow, deletedInventoryRow] = await Promise.all([
+  const [sales, products, inventory, stockHistory, deletedProductsRow, deletedInventoryRow, deletedSales] = await Promise.all([
     readTable(db, "sales"),
     readTable(db, "products"),
     readTable(db, "inventory"),
     readTable(db, "stock_history"),
     db.prepare("SELECT value FROM sync_meta WHERE key = 'deleted_product_keys'").first(),
     db.prepare("SELECT value FROM sync_meta WHERE key = 'deleted_inventory_keys'").first(),
+    db.prepare("SELECT substr(key, 14) AS id FROM sync_meta WHERE key GLOB 'deleted_sale:*'").all(),
   ]);
 
   const parseKeys = (row) => {
@@ -63,7 +67,8 @@ async function getAllData(db) {
     sales, products, inventory, stockHistory,
     deletedProductKeys: parseKeys(deletedProductsRow),
     deletedInventoryKeys: parseKeys(deletedInventoryRow),
-    syncVersion: 2,
+    deletedSaleIds: deletedSales.results.map(row => row.id),
+    syncVersion: 3,
   };
 }
 
@@ -117,21 +122,23 @@ async function saveAllData(db, data) {
   products = products.filter((item) => !deletedProducts.has(canonicalProductKey(item?.name || item?.productName)));
   inventory = inventory.filter((item) => !deletedInventory.has(canonicalProductKey(item?.productName || item?.name)));
 
-  const current = await db.prepare("SELECT COUNT(*) AS count FROM sales").first();
-  const currentSalesCount = current?.count || 0;
-
-  if (sales.length < currentSalesCount) {
-    return {
-      success: false,
-      rejected: true,
-      reason: `クラウド側の売上${currentSalesCount}件より少ない売上${sales.length}件のため、上書きを拒否しました。`,
-      cloudSales: currentSalesCount,
-      receivedSales: sales.length,
-    };
-  }
+  const deletedSaleIds = Number(data.syncVersion) >= 3 && Array.isArray(data.deletedSaleIds)
+    ? data.deletedSaleIds.filter(id => /^\d+$/.test(String(id))).map(String)
+    : [];
 
   const statements = [
-    ...(await replaceTable(db, "sales", saleId, sales)),
+    db.prepare(`
+      INSERT OR IGNORE INTO sync_meta (key, value, updated_at)
+      SELECT 'deleted_sale:' || value, '1', datetime('now') FROM json_each(?)
+    `).bind(JSON.stringify(deletedSaleIds)),
+    ...sales.map(sale => db.prepare(`
+      INSERT INTO sales (id, data, updated_at)
+      SELECT ?1, ?2, datetime('now')
+      WHERE NOT EXISTS (SELECT 1 FROM sync_meta WHERE key = 'deleted_sale:' || ?1)
+      ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+      WHERE COALESCE(json_extract(excluded.data, '$.updatedAt'), 0)
+          > COALESCE(json_extract(sales.data, '$.updatedAt'), 0)
+    `).bind(saleId(sale), JSON.stringify(sale))),
     ...(await replaceKeyedTable(db, "products", productKey, products)),
     ...(await replaceKeyedTable(db, "inventory", inventoryKey, inventory)),
     ...(await replaceTable(db, "stock_history", historyId, stockHistory)),
@@ -150,7 +157,7 @@ async function saveAllData(db, data) {
 
   return {
     success: true,
-    savedSales: sales.length,
+    savedSales: await activeSalesCount(db),
     savedProducts: products.length,
     savedInventory: inventory.length,
     savedStockHistory: stockHistory.length,
@@ -158,6 +165,13 @@ async function saveAllData(db, data) {
     deletedInventoryKeys,
     timestamp: new Date().toISOString(),
   };
+}
+
+async function activeSalesCount(db) {
+  const result = await db.prepare(
+    "SELECT COUNT(*) AS count FROM sales WHERE NOT EXISTS (SELECT 1 FROM sync_meta WHERE key = 'deleted_sale:' || sales.id)"
+  ).first();
+  return result?.count || 0;
 }
 
 export default {
@@ -175,8 +189,7 @@ export default {
     try {
       if (request.method === "GET") {
         if (url.pathname === "/health") {
-          const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM sales").first();
-          return jsonResponse({ ok: true, sales: count?.count || 0 });
+          return jsonResponse({ ok: true, sales: await activeSalesCount(env.DB) });
         }
 
         return jsonResponse(await getAllData(env.DB));
