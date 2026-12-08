@@ -498,7 +498,7 @@
   <div>
     <h1>果物売上管理アプリ</h1>
     <div class="subtitle">Amazon・メルカリ・リベシティ市場・その他 ネット販売管理</div>
-    <div id="app-version" style="font-size:0.72rem;color:rgba(255,255,255,0.82);margin-top:3px;">v2026.12.08-2</div>
+    <div id="app-version" style="font-size:0.72rem;color:rgba(255,255,255,0.82);margin-top:3px;">v2026.12.09-1</div>
   </div>
   <div class="sync-badge" id="sync-badge" title="同期ステータス">
     <div class="sync-dot" id="sync-dot"></div>
@@ -925,6 +925,13 @@
   </div>
 
   <div class="card">
+    <h2>🔑 D1同期キー</h2>
+    <input type="password" id="fruit-sync-key" autocomplete="off" placeholder="同期キー">
+    <button class="btn btn-primary" onclick="configureD1Key()">同期キーを保存</button>
+    <button class="btn btn-secondary" onclick="downloadPreviousD1Data()">切り替え前の端末データを保存</button>
+  </div>
+
+  <div class="card">
     <h2>🔄 データ同期</h2>
     <p style="font-size:0.85rem;color:var(--text-muted);margin-bottom:14px;">
       手動で同期することもできます。別の端末でデータを変更した場合は「データを取得」で最新データを読み込んでください。
@@ -1103,7 +1110,7 @@ if (products.length === 0) {
     { name: 'りんご 3kg', cost: 900, shipping: 500, packing: 80 },
     { name: 'いちご 1パック', cost: 500, shipping: 350, packing: 60 },
   ];
-  saveProducts();
+  localStorage.setItem('fruits_products', JSON.stringify(products));
 }
 
 // 商品名から基本名を抽出（×N部分を除去）
@@ -1155,11 +1162,192 @@ function applyDeletionKeys() {
   inventory = inventory.filter(i => !deletedInventoryKeys.has(normalizeProductName(i.productName)));
 }
 const D1_SYNC_URL = 'https://fruit-app-api.hrs-m-825.workers.dev/';
+const D1_QUEUE_PREFIX = 'fruits_d1_change:';
+let d1Baseline;
+let d1Timer;
+let d1Writing = false;
+let d1Reading = false;
+let d1QueuedWhileWriting = false;
+let d1FlushAfterRead = false;
+
+function isD1Sync(url = gasUrl) {
+  return url.replace(/\/$/, '') === D1_SYNC_URL.replace(/\/$/, '');
+}
+
+function d1Snapshot() {
+  return {
+    sales: new Map(sales.map(row => [String(row.id), JSON.stringify(row)])),
+    products: new Map(products.map(row => [row.name.trim().toLowerCase(), JSON.stringify(row)])),
+    inventory: new Map(inventory.map(row => [row.productName.trim().toLowerCase(), JSON.stringify(row)])),
+    stockHistory: new Map(stockHistory.map(row => [String(row.id), JSON.stringify(row)]))
+  };
+}
+
+function queueD1Changes() {
+  const current = d1Snapshot();
+  if (!d1Baseline) d1Baseline = current;
+  const at = Date.now();
+  for (const [collection, rows] of Object.entries(current)) {
+    const before = d1Baseline[collection];
+    for (const key of new Set([...rows.keys(), ...before.keys()])) {
+      if (before.get(key) === rows.get(key)) continue;
+      const data = rows.has(key) ? JSON.parse(rows.get(key)) : null;
+      localStorage.setItem(D1_QUEUE_PREFIX + crypto.randomUUID(), JSON.stringify({collection, key, data, at}));
+    }
+  }
+  d1Baseline = current;
+  clearTimeout(d1Timer);
+  d1Timer = setTimeout(() => flushD1Changes(), 250);
+}
+
+function pendingD1Entries() {
+  return Object.keys(localStorage).filter(key => key.startsWith(D1_QUEUE_PREFIX))
+    .map(key => [key, JSON.parse(localStorage.getItem(key) || 'null')])
+    .filter(([, change]) => change)
+    .sort((a, b) => a[1].at - b[1].at);
+}
+
+async function d1Request(method, changes) {
+  const key = localStorage.getItem('fruits_d1_key');
+  if (!key) throw new Error('設定で同期キーを入力してください');
+  const options = { method, headers: {Authorization: 'Bearer ' + key}, signal: AbortSignal.timeout(15000) };
+  if (method === 'POST') {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify({syncVersion: 4, changes});
+  }
+  const response = await fetch(D1_SYNC_URL, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || '同期先で処理に失敗しました');
+  return data;
+}
+
+function showD1Status(state, message) {
+  setSyncStatus(state, message);
+  document.getElementById('gas-url-status').textContent = message;
+}
+
+async function flushD1Changes(manual = false) {
+  if (!isD1Sync()) return;
+  if (d1Reading) {
+    d1FlushAfterRead = true;
+    return;
+  }
+  if (d1Writing) {
+    d1QueuedWhileWriting = true;
+    return;
+  }
+  d1Writing = true;
+  d1QueuedWhileWriting = false;
+  let succeeded = false;
+  try {
+    const send = async () => {
+      for (let batch = 0; batch < 4; batch++) {
+        const entries = pendingD1Entries().slice(0, 30);
+        if (!entries.length) break;
+        await d1Request('POST', entries.map(([, change]) => change));
+        for (const [key] of entries) localStorage.removeItem(key);
+      }
+      const remaining = pendingD1Entries().length;
+      showD1Status(remaining ? 'error' : 'success', remaining
+        ? `未同期 ${remaining}件。クラウドへ保存を押して再開してください。`
+        : '変更を保存済み');
+    };
+    if (navigator.locks) await navigator.locks.request('fruit-d1-write', send);
+    else await send();
+    succeeded = true;
+    if (manual) await pullD1(true);
+  } catch (error) {
+    showD1Status('error', '同期エラー：' + error.message);
+  } finally {
+    d1Writing = false;
+    if (succeeded && d1QueuedWhileWriting) {
+      clearTimeout(d1Timer);
+      d1Timer = setTimeout(() => flushD1Changes(), 250);
+    }
+  }
+}
+
+async function pullD1(afterWrite = false) {
+  if (!isD1Sync() || d1Reading || (d1Writing && !afterWrite)) return;
+  d1Reading = true;
+  try {
+    const data = await d1Request('GET');
+    if (!isD1Sync()) return;
+    if (!localStorage.getItem('fruits_d1_before_v4')) {
+      localStorage.setItem('fruits_d1_before_v4', JSON.stringify({sales, products, inventory, stockHistory}));
+    }
+    // Server data and deletion markers are authoritative. Reapply only queued local edits.
+    mergeCloudDeletionKeys(data);
+    deletedProductKeys = new Set(data.deletedProductKeys || []);
+    deletedInventoryKeys = new Set(data.deletedInventoryKeys || []);
+    const collections = {
+      sales: [data.sales, row => String(row.id)],
+      products: [data.products, row => row.name.trim().toLowerCase()],
+      inventory: [data.inventory, row => row.productName.trim().toLowerCase()],
+      stockHistory: [data.stockHistory, row => String(row.id)]
+    };
+    for (const [collection, [rows, keyOf]] of Object.entries(collections)) {
+      const map = new Map(rows.map(row => [keyOf(row), row]));
+      for (const [, change] of pendingD1Entries()) {
+        if (change.collection !== collection) continue;
+        if (change.data === null) map.delete(change.key);
+        else map.set(change.key, change.data);
+      }
+      localStorage.setItem('fruits_' + collection, JSON.stringify([...map.values()]));
+    }
+    sales = normalizeSales(JSON.parse(localStorage.getItem('fruits_sales'))).filter(row => !deletedSaleIds.has(String(row.id)));
+    products = JSON.parse(localStorage.getItem('fruits_products'));
+    inventory = JSON.parse(localStorage.getItem('fruits_inventory'));
+    stockHistory = JSON.parse(localStorage.getItem('fruits_stockHistory'));
+    localStorage.setItem('fruits_deletedProductKeys', JSON.stringify([...deletedProductKeys]));
+    localStorage.setItem('fruits_deletedInventoryKeys', JSON.stringify([...deletedInventoryKeys]));
+    d1Baseline = d1Snapshot();
+    cloudSynced = true;
+    populateProductSelect();
+    renderDashboard(); renderMaster(); renderQuick();
+    if (document.getElementById('tab-list').style.display !== 'none') renderList();
+    if (document.getElementById('tab-inventory').style.display !== 'none') renderInventory();
+    const pending = pendingD1Entries().length;
+    showD1Status(pending ? 'error' : 'success', pending ? `未同期 ${pending}件` : '同期済 / 売上' + sales.length + '件');
+  } catch (error) {
+    showD1Status('error', '同期エラー：' + error.message);
+  } finally {
+    d1Reading = false;
+    if (d1FlushAfterRead) {
+      d1FlushAfterRead = false;
+      clearTimeout(d1Timer);
+      d1Timer = setTimeout(() => flushD1Changes(), 250);
+    }
+  }
+}
+
+function configureD1Key() {
+  const field = document.getElementById('fruit-sync-key');
+  const key = field.value.trim();
+  if (!key) return;
+  localStorage.setItem('fruits_d1_key', key);
+  field.value = '';
+  if (isD1Sync()) pullD1();
+  else useD1SyncUrl();
+}
+
+function downloadPreviousD1Data() {
+  const data = localStorage.getItem('fruits_d1_before_v4');
+  if (!data) { alert('切り替え前の端末データはありません。'); return; }
+  const url = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = '果物売上_同期切り替え前の端末データ.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 let shippingRates = JSON.parse(localStorage.getItem('fruits_shippingRates') || '[]');
 function saveShippingRates() { localStorage.setItem('fruits_shippingRates', JSON.stringify(shippingRates)); }
 
 function saveProducts() {
   localStorage.setItem('fruits_products', JSON.stringify(products));
+  if (isD1Sync()) { queueD1Changes(); return; }
   if (gasUrl && cloudSynced) {
     syncToCloud();
   } else if (gasUrl && !cloudSynced) {
@@ -1169,6 +1357,7 @@ function saveProducts() {
 function saveSales() {
   sales = normalizeSales(sales);
   localStorage.setItem('fruits_sales', JSON.stringify(sales));
+  if (isD1Sync()) { queueD1Changes(); return; }
   if (gasUrl && cloudSynced) {
     syncToCloud();
   } else if (gasUrl && !cloudSynced) {
@@ -1223,6 +1412,7 @@ function saveGasUrl() {
   }
   gasUrl = input;
   localStorage.setItem('fruits_gasUrl', gasUrl);
+  if (isD1Sync()) { d1Baseline = d1Snapshot(); return pullD1(); }
   document.getElementById('gas-url-status').innerHTML =
     '<span style="color:var(--green);">✅ URLを保存しました。接続テスト中...</span>';
   // URL保存時はデータを上書きしない（接続確認のみ）
@@ -1299,6 +1489,7 @@ function clearGasUrl() {
 }
 
 async function syncToCloud(force, showAlert) {
+  if (isD1Sync()) return flushD1Changes(!!force);
   if (!gasUrl) return;
   if (!force && !cloudSynced) return;
   if (cloudSyncInFlight) {
@@ -1432,6 +1623,7 @@ function mergeStockHistory(localHistory, cloudHistory) {
 }
 
 async function loadFromCloud() {
+  if (isD1Sync()) return pullD1();
   if (!gasUrl) { alert('⚙️ 設定タブでApps ScriptのURLを先に登録してください。'); return; }
   if (!confirm('クラウドのデータとこの端末のデータを統合します。よろしいですか？')) return;
   setSyncStatus('syncing', '取得中...');
@@ -2498,6 +2690,7 @@ let stockHistory = JSON.parse(localStorage.getItem('fruits_stockHistory') || '[]
 function saveInventory() {
   localStorage.setItem('fruits_inventory',    JSON.stringify(inventory));
   localStorage.setItem('fruits_stockHistory', JSON.stringify(stockHistory));
+  if (isD1Sync()) { queueD1Changes(); return; }
   if (gasUrl && cloudSynced) {
     syncToCloud();
   } else if (gasUrl && !cloudSynced) {
@@ -2541,7 +2734,7 @@ function repairInventoryFromProducts() {
   localStorage.setItem('fruits_inventory', JSON.stringify(inventory));
   renderInventory();
   renderQuick();
-  if (gasUrl && cloudSynced) syncToCloud(true);
+  if (gasUrl && cloudSynced && !isD1Sync()) syncToCloud(true);
   alert('✅ 商品マスターの商品を在庫一覧へ反映しました（在庫数は0で追加されます）');
 }
 
@@ -2869,6 +3062,8 @@ window.addEventListener('DOMContentLoaded', () => {
 
   // GAS URL が設定済みなら起動時に自動取得（cloudSyncedをtrueにする）
   // ローカルデータを失わないようにIDベースでマージする
+  d1Baseline = d1Snapshot();
+  if (isD1Sync()) { pullD1(); return; }
   if (gasUrl) {
     setSyncStatus('syncing', '取得中...');
     fetch(gasUrl + '?t=' + Date.now())
@@ -2886,9 +3081,7 @@ window.addEventListener('DOMContentLoaded', () => {
         localStorage.setItem('fruits_inventory',    JSON.stringify(inventory));
         localStorage.setItem('fruits_stockHistory', JSON.stringify(stockHistory));
         cloudSynced = true;
-        // ローカルのみに存在していた売上(pendingSync)をクラウドに必ず書き戻す
-        syncToCloud(true);
-        pendingSync = false;
+
         renderDashboard(); renderMaster(); renderQuick(); populateProductSelect();
         if (document.getElementById('tab-list').style.display !== 'none') renderList();
         if (document.getElementById('tab-inventory').style.display !== 'none') renderInventory();
@@ -2902,6 +3095,7 @@ window.addEventListener('DOMContentLoaded', () => {
 // ローカルデータを失わないようにIDベースでマージする
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && gasUrl) {
+    if (isD1Sync()) { pullD1(); return; }
     fetch(gasUrl + '?t=' + Date.now())
       .then(r => r.json())
       .then(data => {
@@ -2917,9 +3111,7 @@ document.addEventListener('visibilitychange', () => {
         localStorage.setItem('fruits_inventory',    JSON.stringify(inventory));
         localStorage.setItem('fruits_stockHistory', JSON.stringify(stockHistory));
         cloudSynced = true;
-        // マージ済みの最新データをクラウドに書き戻す（ローカルのみのデータをGASに反映）
-        syncToCloud(true);
-        pendingSync = false;
+
         renderDashboard();
         renderMaster();
         renderQuick();
