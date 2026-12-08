@@ -498,7 +498,7 @@
   <div>
     <h1>果物売上管理アプリ</h1>
     <div class="subtitle">Amazon・メルカリ・リベシティ市場・その他 ネット販売管理</div>
-    <div id="app-version" style="font-size:0.72rem;color:rgba(255,255,255,0.82);margin-top:3px;">v2026.06.01-2</div>
+    <div id="app-version" style="font-size:0.72rem;color:rgba(255,255,255,0.82);margin-top:3px;">v2026.12.08-1</div>
   </div>
   <div class="sync-badge" id="sync-badge" title="同期ステータス">
     <div class="sync-dot" id="sync-dot"></div>
@@ -1890,7 +1890,7 @@ function renderList() {
   tbody.innerHTML = filteredSales.map(s => `
     <tr>
       <td>${s.date}</td>
-      <td>${s.product}</td>
+      <td>${s.product}${isLegacyAutoSaleCandidate(s) ? '<div class="cell-unit">⚠ 旧自動登録の候補</div>' : ''}</td>
       <td><span class="badge badge-${getBadgeClass(s.platform)}">${s.platform}</span></td>
       <td>${cellUnitTotal(s.price, s.price * s.qty)}</td>
       <td>${cellUnitTotal(s.cost, s.cost * s.qty)}</td>
@@ -2781,28 +2781,16 @@ function renderHistory() {
   `).join('');
 }
 
-// ── 4/13 売上データ一括登録（1回限り） ──
-function injectApril13Sales() {
-  if (localStorage.getItem('fruits_april13_injected')) return;
-  const mk = (id, prod, price, cost, shipping, feeRate) => {
-    const fee = Math.round(price * (feeRate / 100));
-    const qty = 1;
-    const totalRevenue = price * qty;
-    const totalCost = (cost + 0 + fee) * qty + shipping;
-    const profit = totalRevenue - totalCost;
-    const profitRate = totalRevenue > 0 ? Math.round(profit / totalRevenue * 1000) / 10 : 0;
-    return { id, date: '2026-04-13', product: prod, platform: 'メルカリ',
-             price, cost, shipping, packing: 0, feeRate, fee, qty,
-             totalRevenue, totalCost, profit, profitRate };
-  };
-  const entries = [
-    mk(Date.now() + 1, '不知火 5kg【訳あり】',  2580, 648,  990,  10),
-    mk(Date.now() + 2, '不知火 10kg【訳あり】', 3990, 1296, 1050, 10),
-    mk(Date.now() + 3, '不知火 10kg【訳あり】', 3990, 1296, 1050, 10),
-  ];
-  sales.push(...entries);
-  saveSales();
-  localStorage.setItem('fruits_april13_injected', '1');
+// 旧版の自動登録と同じ内容でも、実際の取引の可能性があるため候補として表示する。
+function isLegacyAutoSaleCandidate(sale) {
+  if (sale.date !== '2026-04-13' || sale.platform !== 'メルカリ' ||
+      sale.qty !== 1 || sale.packing !== 0 || sale.feeRate !== 10 ||
+      sale.updatedAt != null || sale.inventoryLinked != null ||
+      sale.inventoryDeducted != null || sale.shippingDetails != null) return false;
+  return (sale.product === '不知火 5kg【訳あり】' &&
+          sale.price === 2580 && sale.cost === 648 && sale.shipping === 990) ||
+         (sale.product === '不知火 10kg【訳あり】' &&
+          sale.price === 3990 && sale.cost === 1296 && sale.shipping === 1050);
 }
 
 // ── 在庫データの旧キー（その他）をリベシティ市場へ移行 ──
@@ -2859,8 +2847,6 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   });
   if (invMigrChanged) localStorage.setItem('fruits_inventory', JSON.stringify(inventory));
-  // 4/13売上データ自動登録（1回限り）
-  injectApril13Sales();
   // 配送料マスターのドロップダウンを初期化
   populateShippingSelect();
   resetShippingDestinations('in');
